@@ -1,0 +1,6 @@
+{
+  "name": "Depthfield",
+  "description": "Transform any JPEG photograph into an explorable 3D spatial scene with AI-assisted depth estimation and real-time pixel positioning.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
