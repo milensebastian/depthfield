@@ -81,7 +81,7 @@ export default function App() {
   const [spatialEnabled, setSpatialEnabled] = useState(true);
   const [immersionMode, setImmersionMode] = useState<ImmersionMode>("window");
   const [depthScale, setDepthScale] = useState(2.4);
-  const [pointSize, setPointSize] = useState(1.8);
+  const [pointSize, setPointSize] = useState(2.6);
   const [autoParallax, setAutoParallax] = useState(false);
   const [dockCollapsed, setDockCollapsed] = useState(false);
 

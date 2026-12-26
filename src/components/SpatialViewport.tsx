@@ -161,9 +161,12 @@ const POINTS_VERTEX_SHADER = /* glsl */ `
     vec4 mvPosition = viewMatrix * worldPos;
     gl_Position = projectionMatrix * mvPosition;
 
-    float distScale = 14.0 / max(3.0, -mvPosition.z);
-    float sizeFactor = uHybridMode > 0.5 ? 0.22 : 0.60 + (1.0 - eased) * 0.08;
-    gl_PointSize = clamp(uPointSize * aScale * sizeFactor * distScale * uPixelRatio, 1.0, 18.0);
+    // Balanced 3D Gaussian splat footprint: neighboring splats kiss cleanly with
+    // zero screen-door pinholes while keeping bark & silhouette detail tack-sharp.
+    float distScale = 16.0 / max(3.0, -mvPosition.z);
+    float depthFocus = 0.92 + 0.16 * clamp(aDepth, 0.0, 1.0);
+    float sizeFactor = uHybridMode > 0.5 ? 0.28 : 1.35 + (1.0 - eased) * 0.10;
+    gl_PointSize = clamp(uPointSize * aScale * sizeFactor * depthFocus * distScale * uPixelRatio, 2.0, 18.0);
   }
 `;
 
@@ -207,21 +210,25 @@ const POINTS_FRAGMENT_SHADER = /* glsl */ `
       if (frameMask < 0.02) discard;
     }
 
-    vec2 c = abs(gl_PointCoord - vec2(0.5));
-    float maskShape = 0.0;
-    if (uHybridMode > 0.5) {
-      float dist = length(c);
-      maskShape = smoothstep(0.5, 0.2, dist);
-    } else {
-      float boxDist = max(c.x, c.y);
-      maskShape = smoothstep(0.5, 0.42, boxDist);
-    }
+    // Sharpened 3D Gaussian splat kernel: dense crisp core with tight exponential decay
+    // (eliminates blocky square corners and soft muddy overlap halos).
+    vec2 centered = gl_PointCoord - vec2(0.5);
+    float r2 = dot(centered, centered) * 4.0;
+    if (r2 > 1.0) discard;
+
+    float sigma = uHybridMode > 0.5 ? 5.5 : 2.2;
+    float gauss = exp(-sigma * r2);
+    float maskShape = uHybridMode > 0.5
+      ? smoothstep(0.05, 0.55, gauss)
+      : smoothstep(0.04, 0.34, gauss);
 
     float alpha = maskShape * uOpacity * vBuildMask * frameMask;
-    if (alpha < 0.03) discard;
+    if (alpha < 0.04) discard;
 
     vec3 pearl = vec3(0.92, 0.96, 1.0);
-    vec3 lifted = pow(max(vColor, vec3(0.0)), vec3(0.9));
+    // Slight core micro-contrast boost gives each splat razor-sharp 3DGS definition
+    float coreBoost = 1.0 + (1.0 - r2) * 0.12;
+    vec3 lifted = clamp(pow(max(vColor, vec3(0.0)), vec3(0.92)) * coreBoost, 0.0, 1.0);
     vec3 flightTint = mix(lifted, pearl, vFlight * 0.20);
     vec3 hybridCol = mix(flightTint, pearl, uHybridMode * 0.62);
     vec3 finalCol = mix(hybridCol, pearl, clamp(vEdgeGlow * 0.9, 0.0, 0.9));
