@@ -1,7 +1,9 @@
-"""Local GPU-accelerated monocular depth server using Depth Anything V2 Small.
+"""Local GPU-accelerated depth + disocclusion inpainting server.
 
-Uses only Python stdlib (http.server) + already-installed PyTorch, Transformers,
-OpenCV, NumPy, and Pillow. Runs 100% locally offline from cached weights.
+Supports Depth Anything V2 Small (fast) and Base (higher detail) in FP16 CUDA
+VRAM with automatic CPU fallback. Computes an edge-aware inpainted background
+plate via OpenCV Telea inpainting so peeking sideways behind foreground objects
+in 3D/VR reveals filled background instead of dark gaps.
 """
 
 from __future__ import annotations
@@ -21,12 +23,61 @@ from transformers import AutoImageProcessor, AutoModelForDepthEstimation
 
 HOST = "127.0.0.1"
 PORT = 8765
-MODEL_ID = "depth-anything/Depth-Anything-V2-Small-hf"
 CACHE_DIR = Path.home() / ".cache" / "landscape_3d_explorer" / "models"
+
+MODEL_REGISTRY = {
+    "small": {
+        "id": "depth-anything/Depth-Anything-V2-Small-hf",
+        "label": "Depth Anything V2 Small",
+    },
+    "base": {
+        "id": "depth-anything/Depth-Anything-V2-Base-hf",
+        "label": "Depth Anything V2 Base",
+    },
+}
+
+
+def compute_inpainted_backdrop(
+    rgb_np: np.ndarray,
+    depth_norm: np.ndarray,
+) -> bytes:
+    """Create an inpainted background JPEG behind foreground depth silhouettes."""
+    h, w = rgb_np.shape[:2]
+    max_w = 640
+    if w > max_w:
+        scale = max_w / float(w)
+        iw, ih = max(64, int(round(w * scale))), max(64, int(round(h * scale)))
+        rgb_work = cv2.resize(rgb_np, (iw, ih), interpolation=cv2.INTER_AREA)
+        d_work = cv2.resize(depth_norm, (iw, ih), interpolation=cv2.INTER_LINEAR)
+    else:
+        rgb_work = rgb_np
+        d_work = depth_norm
+
+    gx = cv2.Sobel(d_work, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(d_work, cv2.CV_32F, 0, 1, ksize=3)
+    grad = np.sqrt(gx * gx + gy * gy)
+
+    local_mean = cv2.blur(d_work, (17, 17))
+    strong_edge = (grad > 0.14).astype(np.uint8)
+    edge_band = cv2.dilate(strong_edge, np.ones((9, 9), np.uint8), iterations=1)
+    fg_edge_mask = ((edge_band > 0) & (d_work >= local_mean - 0.02)).astype(np.uint8) * 255
+    fg_edge_mask = cv2.dilate(fg_edge_mask, np.ones((5, 5), np.uint8), iterations=1)
+
+    bgr = cv2.cvtColor(rgb_work, cv2.COLOR_RGB2BGR)
+    if np.count_nonzero(fg_edge_mask) > 0:
+        inpainted_bgr = cv2.inpaint(bgr, fg_edge_mask, inpaintRadius=7, flags=cv2.INPAINT_TELEA)
+    else:
+        inpainted_bgr = bgr
+
+    inpainted_bgr = cv2.GaussianBlur(inpainted_bgr, (5, 5), sigmaX=1.2)
+    ok, enc = cv2.imencode(".jpg", inpainted_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
+    if not ok:
+        raise RuntimeError("Failed to encode inpainted backdrop JPEG.")
+    return enc.tobytes()
 
 
 class LocalDepthEngine:
-    """Singleton holding Depth Anything V2 Small in GPU VRAM (FP16) or CPU fallback."""
+    """Manages Depth Anything V2 Small/Base in GPU VRAM (FP16) or CPU fallback."""
 
     def __init__(self) -> None:
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -34,37 +85,76 @@ class LocalDepthEngine:
         self.device_name = (
             torch.cuda.get_device_name(0) if self.device == "cuda" else "CPU"
         )
-        print(f"[depth_server] Loading {MODEL_ID} on {self.device.upper()} ({self.device_name})...", flush=True)
-        t0 = time.perf_counter()
+        self.active_size: str = "small"
+        self.processor = None
+        self.model = None
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        self._load_size("small")
+
+    def _load_size(self, size_key: str) -> None:
+        size_key = size_key if size_key in MODEL_REGISTRY else "small"
+        if self.model is not None and self.active_size == size_key:
+            return
+
+        info = MODEL_REGISTRY[size_key]
+        print(
+            f"[depth_server] Loading {info['label']} ({info['id']}) on {self.device.upper()}...",
+            flush=True,
+        )
+        t0 = time.perf_counter()
+
+        if self.model is not None:
+            del self.model
+            del self.processor
+            self.model = None
+            self.processor = None
+            if self.device == "cuda":
+                torch.cuda.empty_cache()
+
         try:
-            self.processor = AutoImageProcessor.from_pretrained(
-                MODEL_ID, cache_dir=str(CACHE_DIR), local_files_only=True
+            proc = AutoImageProcessor.from_pretrained(
+                info["id"], cache_dir=str(CACHE_DIR), local_files_only=True
             )
-            self.model = AutoModelForDepthEstimation.from_pretrained(
-                MODEL_ID, cache_dir=str(CACHE_DIR), local_files_only=True
+            mod = AutoModelForDepthEstimation.from_pretrained(
+                info["id"], cache_dir=str(CACHE_DIR), local_files_only=True
             )
         except Exception:
-            self.processor = AutoImageProcessor.from_pretrained(MODEL_ID, cache_dir=str(CACHE_DIR))
-            self.model = AutoModelForDepthEstimation.from_pretrained(MODEL_ID, cache_dir=str(CACHE_DIR))
+            proc = AutoImageProcessor.from_pretrained(info["id"], cache_dir=str(CACHE_DIR))
+            mod = AutoModelForDepthEstimation.from_pretrained(info["id"], cache_dir=str(CACHE_DIR))
 
-        self.model.eval().to(device=self.device, dtype=self.dtype)
-        # Warm up once on GPU so the first real user image is instantaneous.
+        mod.eval().to(device=self.device, dtype=self.dtype)
         if self.device == "cuda":
             with torch.inference_mode():
                 dummy = Image.new("RGB", (256, 256), (128, 128, 128))
-                inp = self.processor(images=dummy, return_tensors="pt")
+                inp = proc(images=dummy, return_tensors="pt")
                 inp = {
                     k: (v.to(device=self.device, dtype=self.dtype) if v.is_floating_point() else v.to(self.device))
                     for k, v in inp.items()
                 }
-                _ = self.model(**inp)
+                _ = mod(**inp)
             torch.cuda.synchronize()
-        print(f"[depth_server] Ready in {(time.perf_counter() - t0):.2f}s on {self.device_name}!", flush=True)
 
-    def predict(self, image_bytes: bytes, target_w: int, target_h: int) -> tuple[np.ndarray, int]:
+        self.processor = proc
+        self.model = mod
+        self.active_size = size_key
+        print(
+            f"[depth_server] {info['label']} ready in {(time.perf_counter() - t0):.2f}s!",
+            flush=True,
+        )
+
+    def predict(
+        self,
+        image_bytes: bytes,
+        target_w: int,
+        target_h: int,
+        model_size: str = "small",
+        with_inpaint: bool = True,
+    ) -> tuple[np.ndarray, int, str | None, str]:
+        self._load_size(model_size)
         t0 = time.perf_counter()
         pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        rgb_np = np.array(pil_img, dtype=np.uint8)
+
         inputs = self.processor(images=pil_img, return_tensors="pt")
         if self.device == "cuda":
             inputs = {
@@ -98,11 +188,20 @@ class LocalDepthEngine:
             depth = (depth - d_min) / max(d_max - d_min, 1e-6)
 
         depth = np.clip(depth, 0.0, 1.0).astype(np.float32)
-        # Edge-preserving bilateral filter keeps silhouettes razor-sharp while removing flat-wall noise.
         depth = cv2.bilateralFilter(depth, d=5, sigmaColor=0.035, sigmaSpace=5.0)
         depth = np.clip(depth, 0.0, 1.0).astype(np.float32)
+
+        inpainted_url: str | None = None
+        if with_inpaint:
+            try:
+                jpg_bytes = compute_inpainted_backdrop(rgb_np, depth)
+                inpainted_url = "data:image/jpeg;base64," + base64.b64encode(jpg_bytes).decode("ascii")
+            except Exception as exc:
+                print(f"[depth_server] Inpaint warning: {exc}", flush=True)
+
         ms = int(round((time.perf_counter() - t0) * 1000.0))
-        return np.ascontiguousarray(depth, dtype=np.float32), ms
+        label = MODEL_REGISTRY[self.active_size]["label"]
+        return np.ascontiguousarray(depth, dtype=np.float32), ms, inpainted_url, label
 
 
 ENGINE = LocalDepthEngine()
@@ -131,7 +230,9 @@ class Handler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
-                    "model": "Depth Anything V2 Small",
+                    "model": MODEL_REGISTRY[ENGINE.active_size]["label"],
+                    "modelSize": ENGINE.active_size,
+                    "availableModels": list(MODEL_REGISTRY.keys()),
                     "device": ENGINE.device,
                     "deviceName": ENGINE.device_name,
                 },
@@ -150,13 +251,15 @@ class Handler(BaseHTTPRequestHandler):
             data_url = str(data.get("imageDataUrl", ""))
             width = max(16, min(1600, int(data.get("width", 640))))
             height = max(16, min(1600, int(data.get("height", 360))))
-            if "," in data_url:
-                b64_part = data_url.split(",", 1)[1]
-            else:
-                b64_part = data_url
+            model_size = str(data.get("modelSize", "small")).lower()
+            with_inpaint = bool(data.get("inpaint", True))
+
+            b64_part = data_url.split(",", 1)[1] if "," in data_url else data_url
             img_bytes = base64.b64decode(b64_part)
 
-            depth_arr, duration_ms = ENGINE.predict(img_bytes, width, height)
+            depth_arr, duration_ms, inpainted_url, label = ENGINE.predict(
+                img_bytes, width, height, model_size=model_size, with_inpaint=with_inpaint
+            )
             depth_b64 = base64.b64encode(depth_arr.tobytes()).decode("ascii")
             self._send_json(
                 200,
@@ -165,8 +268,10 @@ class Handler(BaseHTTPRequestHandler):
                     "width": width,
                     "height": height,
                     "depthFloat32Base64": depth_b64,
+                    "inpaintedBackdropDataUrl": inpainted_url,
                     "durationMs": duration_ms,
-                    "model": "Depth Anything V2 Small",
+                    "model": label,
+                    "modelSize": ENGINE.active_size,
                     "device": ENGINE.device,
                     "deviceName": ENGINE.device_name,
                 },
@@ -175,7 +280,6 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
 
     def log_message(self, format: str, *args) -> None:
-        # Keep console output crisp and readable.
         pass
 
 

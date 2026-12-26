@@ -14,6 +14,8 @@ interface DepthStageProps {
   normalDataUrl: string | null;
   analysis: DepthAnalysisSummary | null;
   quality: DepthQuality;
+  modelSize: "small" | "base";
+  onChangeModelSize: (size: "small" | "base") => void;
   settings: DepthSettings;
   onChangeQuality: (quality: DepthQuality) => void;
   onChangeSettings: (next: DepthSettings) => void;
@@ -29,6 +31,8 @@ export function DepthStage({
   normalDataUrl,
   analysis,
   quality,
+  modelSize,
+  onChangeModelSize,
   settings,
   onChangeQuality,
   onChangeSettings,
@@ -85,6 +89,28 @@ export function DepthStage({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {/* Local AI depth model pill */}
+            <div
+              role="group"
+              aria-label="AI depth model"
+              className="vision-glass-subtle flex items-center gap-0.5 rounded-full p-1"
+            >
+              {(["small", "base"] as const).map((sz) => (
+                <button
+                  key={sz}
+                  type="button"
+                  onClick={() => onChangeModelSize(sz)}
+                  className={`rounded-full px-3 py-1 text-[12px] font-medium capitalize whitespace-nowrap transition-colors ${
+                    modelSize === sz
+                      ? "bg-white text-[#0b0c10]"
+                      : "text-white/55 hover:text-white"
+                  }`}
+                >
+                  {sz === "small" ? "AI Small" : "AI Base"}
+                </button>
+              ))}
+            </div>
+
             {/* Quality pill */}
             <div
               role="group"

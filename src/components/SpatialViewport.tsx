@@ -28,6 +28,7 @@ import { clampExplorationCamera } from "../utils/pipeline";
 export interface SpatialViewportHandle {
   captureSnapshot: () => string | null;
   resetCamera: () => void;
+  enterVR: () => Promise<{ ok: boolean; message: string }>;
 }
 
 export interface SpatialViewportProps {
@@ -37,12 +38,14 @@ export interface SpatialViewportProps {
   sampleWidth: number;
   sampleHeight: number;
   depthField: Float32Array;
+  inpaintedBackdropDataUrl?: string | null;
   depthScale: number;
   pointSize: number;
   renderMode: RenderMode;
   cameraMode: CameraMode;
   spatialEnabled: boolean;
   immersionMode: ImmersionMode;
+  sbsStereo?: boolean;
   positioningAngle: PositioningAngle;
   positionProgress: number; // 0..1 (Stage 3 pixel flight)
   buildProgress: number; // 0..1 (Stage 4 mesh construction)
@@ -161,12 +164,11 @@ const POINTS_VERTEX_SHADER = /* glsl */ `
     vec4 mvPosition = viewMatrix * worldPos;
     gl_Position = projectionMatrix * mvPosition;
 
-    // Balanced 3D Gaussian splat footprint: neighboring splats kiss cleanly with
-    // zero screen-door pinholes while keeping bark & silhouette detail tack-sharp.
-    float distScale = 16.0 / max(3.0, -mvPosition.z);
-    float depthFocus = 0.92 + 0.16 * clamp(aDepth, 0.0, 1.0);
-    float sizeFactor = uHybridMode > 0.5 ? 0.28 : 1.35 + (1.0 - eased) * 0.10;
-    gl_PointSize = clamp(uPointSize * aScale * sizeFactor * depthFocus * distScale * uPixelRatio, 2.0, 18.0);
+    // Ultra-dense tiny micro-pixel Gaussian splats for razor-sharp photographic detail
+    float distScale = 14.0 / max(3.0, -mvPosition.z);
+    float depthFocus = 0.94 + 0.12 * clamp(aDepth, 0.0, 1.0);
+    float sizeFactor = uHybridMode > 0.5 ? 0.20 : 0.78 + (1.0 - eased) * 0.06;
+    gl_PointSize = clamp(uPointSize * aScale * sizeFactor * depthFocus * distScale * uPixelRatio, 1.0, 12.0);
   }
 `;
 
@@ -286,6 +288,11 @@ const MESH_FRAGMENT_SHADER = /* glsl */ `
   uniform float uSpatialAmount;
   uniform vec3 uFogColor;
   uniform float uFogDensity;
+  uniform float uFocusDepth;      // Focal plane depth (0..1) for optical DoF
+  uniform float uDofStrength;     // Subtle bokeh strength (0 = off)
+  uniform float uLayerMin;        // LDI plane lower depth cutoff
+  uniform float uLayerMax;        // LDI plane upper depth cutoff
+  uniform float uLayerFeather;    // Smooth alpha feather between LDI planes
 
   varying vec2 vUv;
   varying vec3 vWorldPos;
@@ -297,7 +304,32 @@ const MESH_FRAGMENT_SHADER = /* glsl */ `
   ${ROUNDED_BOX_GLSL}
 
   void main() {
-    vec4 tex = texture2D(uMap, vUv);
+    // 3-layer LDI alpha mask (isolates Background / Midground / Foreground planes cleanly)
+    float ldiMask = 1.0;
+    if (uLayerFeather > 0.001) {
+      float lo = uLayerMin <= 0.001 ? 1.0 : smoothstep(uLayerMin - uLayerFeather, uLayerMin + uLayerFeather, vDepth);
+      float hi = uLayerMax >= 0.999 ? 1.0 : 1.0 - smoothstep(uLayerMax - uLayerFeather, uLayerMax + uLayerFeather, vDepth);
+      ldiMask = lo * hi;
+      if (ldiMask < 0.02) discard;
+    }
+
+    // Distance-based optical bokeh Depth-of-Field (keeps focal subject tack-sharp)
+    vec3 sharpSample = texture2D(uMap, vUv).rgb;
+    float coc = clamp(abs(vDepth - uFocusDepth) - 0.14, 0.0, 1.0);
+    float dofMix = clamp(coc * coc * uDofStrength * uSpatialAmount, 0.0, 0.72);
+    vec3 sampledRgb = sharpSample;
+    if (dofMix > 0.01) {
+      float r = coc * 0.0052;
+      vec2 stepX = vec2(r / max(0.5, uAspect), 0.0);
+      vec2 stepY = vec2(0.0, r);
+      vec3 bokeh = sharpSample * 0.28;
+      bokeh += texture2D(uMap, clamp(vUv + stepX, 0.002, 0.998)).rgb * 0.18;
+      bokeh += texture2D(uMap, clamp(vUv - stepX, 0.002, 0.998)).rgb * 0.18;
+      bokeh += texture2D(uMap, clamp(vUv + stepY, 0.002, 0.998)).rgb * 0.18;
+      bokeh += texture2D(uMap, clamp(vUv - stepY, 0.002, 0.998)).rgb * 0.18;
+      sampledRgb = mix(sharpSample, bokeh, dofMix);
+    }
+    vec4 tex = vec4(sampledRgb, 1.0);
 
     // Ray-project onto a straight floating glass plane at z = 0 in Window mode
     // so foreground objects never warp or notch the rounded frame!
@@ -349,7 +381,7 @@ const MESH_FRAGMENT_SHADER = /* glsl */ `
     vec3 finalCol = mix(baseCol, uFogColor, clamp(fogFactor * 0.18, 0.0, 0.28));
 
     float edgeFade = mix(1.0, smoothstep(0.0, 0.24, vEdgeFade), uSpatialAmount);
-    float alpha = uOpacity * visible * portalAlpha * edgeFade;
+    float alpha = uOpacity * visible * portalAlpha * edgeFade * ldiMask;
     if (alpha < 0.015) discard;
 
     gl_FragColor = vec4(finalCol, alpha);
@@ -531,6 +563,7 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
     const apiRef = useRef<{
       captureSnapshot: () => string | null;
       resetCamera: () => void;
+      enterVR: () => Promise<{ ok: boolean; message: string }>;
       syncSceneProps: () => void;
       rebuildGeometry: () => void;
       setCameraPreset: (angle: PositioningAngle) => void;
@@ -539,6 +572,11 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
     useImperativeHandle(ref, () => ({
       captureSnapshot: () => apiRef.current?.captureSnapshot() ?? null,
       resetCamera: () => apiRef.current?.resetCamera(),
+      enterVR: async () =>
+        (await apiRef.current?.enterVR()) ?? {
+          ok: false,
+          message: "3D viewport is still initializing.",
+        },
     }));
 
     // Mount WebGLRenderer & scene once
@@ -647,10 +685,18 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
       // Shared dynamic geometry/material holders
       let photoTexture: THREE.Texture | null = null;
       let loadedTextureUrl = "";
+      let inpaintedTexture: THREE.Texture | null = null;
+      let loadedInpaintUrl = "";
+      const stereoCam = new THREE.StereoCamera();
+      stereoCam.eyeSep = 0.064 * 2.4; // Comfortably scaled IPD for 10-unit spatial frame
+      let xrSessionActive = false;
+      let xrPrevGroupZ = 0;
       let pointsObj: THREE.Points | null = null;
       let pointsMat: THREE.ShaderMaterial | null = null;
       let meshObj: THREE.Mesh | null = null;
       let meshMat: THREE.ShaderMaterial | null = null;
+      let fgMeshObj: THREE.Mesh | null = null;
+      let fgMeshMat: THREE.ShaderMaterial | null = null;
       let wireObj: THREE.LineSegments | null = null;
       let wireMat: THREE.LineBasicMaterial | null = null;
       let raysObj: THREE.LineSegments | null = null;
@@ -719,6 +765,13 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
           meshMat?.dispose();
           meshObj = null;
           meshMat = null;
+        }
+        if (fgMeshObj) {
+          reconstructionGroup.remove(fgMeshObj);
+          // Shares mGeo buffer with meshObj; only dispose material.
+          fgMeshMat?.dispose();
+          fgMeshObj = null;
+          fgMeshMat = null;
         }
         if (wireObj) {
           reconstructionGroup.remove(wireObj);
@@ -836,7 +889,8 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
           const oldTex = photoTexture;
           photoTexture = hiResTex;
           if (meshMat) meshMat.uniforms.uMap.value = hiResTex;
-          if (backdropMat) backdropMat.uniforms.uMap.value = hiResTex;
+          if (fgMeshMat) fgMeshMat.uniforms.uMap.value = hiResTex;
+          if (backdropMat && !inpaintedTexture) backdropMat.uniforms.uMap.value = hiResTex;
           if (oldTex && oldTex !== hiResTex) oldTex.dispose();
           requestRender();
         });
@@ -874,8 +928,8 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
         // Smooth high-frequency brightness spikes out of 3D vertex geometry so walls stay straight
         const geoDepthField = smoothMeshDepthField(p.depthField, p.sampleWidth, p.sampleHeight);
 
-        // Ultra-dense high-precision micro-pixel cloud for razor-sharp photographic accuracy
-        const maxPointCols = isSoftwareGl ? 240 : 640;
+        // Ultra-dense micro-pixel cloud (up to 1280 cols = ~700k–900k+ individual points on GPU)
+        const maxPointCols = isSoftwareGl ? 320 : 1280;
         const pointStep = Math.max(1, Math.ceil(p.sampleWidth / maxPointCols));
         const cloud = computePointCloudData(
           p.rgba,
@@ -977,6 +1031,32 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
         backdropObj.position.z = -p.depthScale * 0.38;
         reconstructionGroup.add(backdropObj);
 
+        // Upgrade backdrop plate automatically with OpenCV Telea inpainted background
+        if (p.inpaintedBackdropDataUrl) {
+          if (loadedInpaintUrl !== p.inpaintedBackdropDataUrl || !inpaintedTexture) {
+            const urlToLoad = p.inpaintedBackdropDataUrl;
+            loadedInpaintUrl = urlToLoad;
+            const inpLoader = new THREE.TextureLoader();
+            inpLoader.load(urlToLoad, (tex) => {
+              if (disposed || loadedInpaintUrl !== urlToLoad) {
+                tex.dispose();
+                return;
+              }
+              tex.colorSpace = THREE.SRGBColorSpace;
+              tex.minFilter = THREE.LinearFilter;
+              tex.magFilter = THREE.LinearFilter;
+              tex.needsUpdate = true;
+              const prev = inpaintedTexture;
+              inpaintedTexture = tex;
+              if (backdropMat) backdropMat.uniforms.uMap.value = tex;
+              if (prev && prev !== tex) prev.dispose();
+              requestRender();
+            });
+          } else if (inpaintedTexture) {
+            backdropMat.uniforms.uMap.value = inpaintedTexture;
+          }
+        }
+
         // Indexed displaced spatial relief mesh
         const targetMeshWidth = isSoftwareGl ? 192 : 268;
         const meshDepth = downsampleDepthField(
@@ -1017,6 +1097,12 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
             uPlaneWidth: { value: PLANE_WIDTH },
             uFogColor: { value: bgColor.clone() },
             uFogDensity: { value: fog.density },
+            uFocusDepth: { value: 0.56 },
+            uDofStrength: { value: 0.42 },
+            // Layer 1 (Midground relief plane — full depth base up to foreground handoff)
+            uLayerMin: { value: 0.0 },
+            uLayerMax: { value: 0.72 },
+            uLayerFeather: { value: 0.075 },
           },
           vertexShader: MESH_VERTEX_SHADER,
           fragmentShader: MESH_FRAGMENT_SHADER,
@@ -1025,7 +1111,20 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
         });
 
         meshObj = new THREE.Mesh(mGeo, meshMat);
+        meshObj.renderOrder = 1;
         reconstructionGroup.add(meshObj);
+
+        // Layer 2 (Foreground floating LDI plane — crisp depth separation over Midground & inpainted Background)
+        fgMeshMat = meshMat.clone();
+        fgMeshMat.uniforms.uMap = { value: photoTexture };
+        fgMeshMat.uniforms.uLayerMin = { value: 0.62 };
+        fgMeshMat.uniforms.uLayerMax = { value: 1.0 };
+        fgMeshMat.uniforms.uLayerFeather = { value: 0.065 };
+        fgMeshMat.uniforms.uDofStrength = { value: 0.32 };
+        fgMeshObj = new THREE.Mesh(mGeo, fgMeshMat);
+        fgMeshObj.position.z = 0.025 * p.depthScale;
+        fgMeshObj.renderOrder = 2;
+        reconstructionGroup.add(fgMeshObj);
 
         // Delicate silver-white architectural wireframe scaffold
         const wireStride = Math.max(4, Math.floor(meshDepth.width / 32));
@@ -1130,11 +1229,27 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
           meshMat.uniforms.uRimEnabled.value =
             p.stage === "explore" && p.cameraMode === "explore" ? 1.0 : 0.35;
           meshObj.visible = mOpacity > 0.01;
+
+          if (fgMeshMat && fgMeshObj) {
+            if (photoTexture && fgMeshMat.uniforms.uMap.value !== photoTexture) {
+              fgMeshMat.uniforms.uMap.value = photoTexture;
+            }
+            fgMeshMat.uniforms.uOpacity.value = mOpacity;
+            fgMeshMat.uniforms.uBuildProgress.value = mBuild;
+            fgMeshMat.uniforms.uSpatialAmount.value = activeSpatial;
+            fgMeshMat.uniforms.uImmersive.value = activeImmersive;
+            fgMeshMat.uniforms.uPortalWindow.value = isPortalWindow;
+            fgMeshMat.uniforms.uRimEnabled.value =
+              p.stage === "explore" && p.cameraMode === "explore" ? 1.0 : 0.35;
+            fgMeshObj.position.z = 0.025 * p.depthScale * activeSpatial;
+            fgMeshObj.visible = mOpacity > 0.01;
+          }
         }
 
         if (backdropMat && backdropObj) {
-          if (photoTexture && backdropMat.uniforms.uMap.value !== photoTexture) {
-            backdropMat.uniforms.uMap.value = photoTexture;
+          const preferredBackdrop = inpaintedTexture ?? photoTexture;
+          if (preferredBackdrop && backdropMat.uniforms.uMap.value !== preferredBackdrop) {
+            backdropMat.uniforms.uMap.value = preferredBackdrop;
           }
           // Soft optical blur behind foreground silhouettes in Explore mode (zero black holes!)
           let bdOpacity = 0;
@@ -1500,6 +1615,31 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
       }
 
       function renderOnce() {
+        const p = propsRef.current;
+        if (p.sbsStereo && !xrSessionActive) {
+          // Side-by-Side (SBS) 3D Stereo mode for XREAL/Rokid/Viture glasses & Cardboard VR
+          const size = new THREE.Vector2();
+          renderer.getSize(size);
+          const halfW = Math.floor(size.x * 0.5);
+          const h = size.y;
+          camera.aspect = Math.max(0.5, halfW / Math.max(1, h));
+          camera.updateProjectionMatrix();
+          stereoCam.aspect = 0.5;
+          stereoCam.update(camera);
+
+          renderer.setScissorTest(true);
+          renderer.setScissor(0, 0, halfW, h);
+          renderer.setViewport(0, 0, halfW, h);
+          renderer.render(scene, stereoCam.cameraL);
+
+          renderer.setScissor(halfW, 0, size.x - halfW, h);
+          renderer.setViewport(halfW, 0, size.x - halfW, h);
+          renderer.render(scene, stereoCam.cameraR);
+
+          renderer.setScissorTest(false);
+          renderer.setViewport(0, 0, size.x, h);
+          return;
+        }
         renderer.render(scene, camera);
       }
 
@@ -1735,6 +1875,59 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
             requestRender();
           } else {
             setCameraPreset(propsRef.current.positioningAngle);
+          }
+        },
+        enterVR: async () => {
+          const nav = navigator as Navigator & {
+            xr?: {
+              isSessionSupported: (mode: string) => Promise<boolean>;
+              requestSession: (mode: string, opts?: Record<string, unknown>) => Promise<XRSession>;
+            };
+          };
+          if (!nav.xr) {
+            return {
+              ok: false,
+              message: "WebXR not available in this browser. Use SBS 3D mode for AR/VR glasses, or open on Quest/Vision Pro.",
+            };
+          }
+          try {
+            const supported = await nav.xr.isSessionSupported("immersive-vr");
+            if (!supported) {
+              return {
+                ok: false,
+                message: "No immersive VR headset detected. Try SBS 3D mode for stereo glasses or connect a Quest/PCVR headset.",
+              };
+            }
+            const session = await nav.xr.requestSession("immersive-vr", {
+              optionalFeatures: ["local-floor", "bounded-floor"],
+            });
+            renderer.xr.enabled = true;
+            xrSessionActive = true;
+            xrPrevGroupZ = reconstructionGroup.position.z;
+            // Place the floating spatial scene comfortably in front of the viewer at eye height
+            reconstructionGroup.position.z = -5.5;
+            reconstructionGroup.position.y = 1.4;
+            session.addEventListener("end", () => {
+              xrSessionActive = false;
+              renderer.xr.enabled = false;
+              renderer.setAnimationLoop(null);
+              reconstructionGroup.position.z = xrPrevGroupZ;
+              reconstructionGroup.position.y = 0;
+              requestRender();
+            });
+            await renderer.xr.setSession(session);
+            renderer.setAnimationLoop(() => {
+              if (!disposed) {
+                applyVisualWeights();
+                renderer.render(scene, camera);
+              }
+            });
+            return { ok: true, message: "Entered immersive WebXR VR session." };
+          } catch (err) {
+            return {
+              ok: false,
+              message: err instanceof Error ? err.message : "Could not start WebXR VR session.",
+            };
           }
         },
         syncSceneProps,

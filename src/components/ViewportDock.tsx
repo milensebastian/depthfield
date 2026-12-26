@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronUp,
   Expand,
+  Glasses,
   Minimize2,
   Move3d,
   Pause,
@@ -46,6 +47,9 @@ interface ViewportDockProps {
   onToggleSpatial: () => void;
   immersionMode: ImmersionMode;
   onChangeImmersionMode: (mode: ImmersionMode) => void;
+  sbsStereo: boolean;
+  onToggleSbsStereo: () => void;
+  onEnterVR: () => void;
   autoParallax: boolean;
   onToggleAutoParallax: () => void;
   depthScale: number;
@@ -285,6 +289,32 @@ export function ViewportDock(props: ViewportDockProps) {
                   className="studio-range w-16"
                 />
               </label>
+
+              {/* VR & SBS 3D Stereo */}
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={props.onToggleSbsStereo}
+                  aria-pressed={props.sbsStereo}
+                  title="Side-by-Side 3D stereo for AR/VR glasses & Cardboard"
+                  className={`rounded-full px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors ${
+                    props.sbsStereo
+                      ? "bg-white text-[#0b0c10]"
+                      : "bg-white/[0.08] text-white/75 hover:bg-white/[0.18] hover:text-white"
+                  }`}
+                >
+                  SBS 3D
+                </button>
+                <button
+                  type="button"
+                  onClick={props.onEnterVR}
+                  title="Enter immersive WebXR VR headset mode"
+                  className="flex items-center gap-1 rounded-full bg-white/[0.12] px-2.5 py-1 text-[11px] font-medium text-white whitespace-nowrap transition-colors hover:bg-white/[0.22]"
+                >
+                  <Glasses className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>VR</span>
+                </button>
+              </div>
 
               {/* Reset & Snapshot */}
               <div className="flex items-center gap-1">

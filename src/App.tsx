@@ -59,9 +59,13 @@ export default function App() {
   const [depthSettings, setDepthSettings] = useState<DepthSettings>(DEFAULT_DEPTH_SETTINGS);
   const [loadingSampleId, setLoadingSampleId] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [modelSize, setModelSize] = useState<"small" | "base">("small");
+  const [sbsStereo, setSbsStereo] = useState(false);
+  const [vrNotice, setVrNotice] = useState<string | null>(null);
   const [aiDepthState, setAiDepthState] = useState<{
     photoKey: string;
     depth: Float32Array;
+    inpaintedBackdropDataUrl: string | null;
     width: number;
     height: number;
     durationMs: number;
@@ -81,7 +85,7 @@ export default function App() {
   const [spatialEnabled, setSpatialEnabled] = useState(true);
   const [immersionMode, setImmersionMode] = useState<ImmersionMode>("window");
   const [depthScale, setDepthScale] = useState(2.4);
-  const [pointSize, setPointSize] = useState(2.6);
+  const [pointSize, setPointSize] = useState(1.4);
   const [autoParallax, setAutoParallax] = useState(false);
   const [dockCollapsed, setDockCollapsed] = useState(false);
 
@@ -109,10 +113,10 @@ export default function App() {
     return { res, summary };
   }, [pixels, photo, quality, depthSettings.perspective, depthSettings.haze]);
 
-  // Automatic local GPU upgrade via Depth Anything V2 Small (/api/depth)
+  // Automatic local GPU upgrade via Depth Anything V2 Small/Base (/api/depth)
   useEffect(() => {
     if (!photo || !pixels) return;
-    const photoKey = `${photo.name}:${pixels.width}x${pixels.height}:${photo.dataUrl.length}`;
+    const photoKey = `${photo.name}:${pixels.width}x${pixels.height}:${modelSize}:${photo.dataUrl.length}`;
     if (aiDepthState && aiDepthState.photoKey === photoKey) return;
 
     let cancelled = false;
@@ -125,6 +129,8 @@ export default function App() {
             imageDataUrl: photo.dataUrl,
             width: pixels.width,
             height: pixels.height,
+            modelSize,
+            inpaint: true,
           }),
         });
         if (!res.ok || cancelled) return;
@@ -141,6 +147,7 @@ export default function App() {
           setAiDepthState({
             photoKey,
             depth: floatDepth,
+            inpaintedBackdropDataUrl: json.inpaintedBackdropDataUrl ?? null,
             width: pixels.width,
             height: pixels.height,
             durationMs: Number(json.durationMs) || 0,
@@ -155,27 +162,27 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [photo, pixels, aiDepthState]);
+  }, [photo, pixels, modelSize, aiDepthState]);
 
   // Apply fast real-time tuning (relief, contrast, fine micro-detail, invert)
+  const currentPhotoKey =
+    photo && pixels ? `${photo.name}:${pixels.width}x${pixels.height}:${modelSize}:${photo.dataUrl.length}` : "";
+  const activeAi = aiDepthState && aiDepthState.photoKey === currentPhotoKey ? aiDepthState : null;
+
   const adjustedDepthField = useMemo(() => {
     if (!depthResult) return null;
-    const photoKey = photo && pixels ? `${photo.name}:${pixels.width}x${pixels.height}:${photo.dataUrl.length}` : "";
-    const usingAi = aiDepthState && aiDepthState.photoKey === photoKey;
-    const baseDepth = usingAi ? aiDepthState.depth : depthResult.res.depth;
+    const baseDepth = activeAi ? activeAi.depth : depthResult.res.depth;
     return applyDepthAdjustments(
       baseDepth,
       depthSettings.strength,
       depthSettings.contrast,
       depthSettings.invert,
       depthResult.res.microDetail,
-      usingAi ? depthSettings.detail * 0.25 : depthSettings.detail,
+      activeAi ? depthSettings.detail * 0.25 : depthSettings.detail,
     );
   }, [
     depthResult,
-    aiDepthState,
-    photo,
-    pixels,
+    activeAi,
     depthSettings.strength,
     depthSettings.contrast,
     depthSettings.invert,
@@ -399,8 +406,18 @@ export default function App() {
             photo={photo}
             depthDataUrl={depthDataUrl}
             normalDataUrl={normalDataUrl}
-            analysis={depthResult?.summary ?? null}
+            analysis={
+              depthResult
+                ? {
+                    ...depthResult.summary,
+                    durationMs: activeAi ? activeAi.durationMs : depthResult.summary.durationMs,
+                    title: activeAi ? `${photo.name} · ${activeAi.model}` : depthResult.summary.title,
+                  }
+                : null
+            }
             quality={quality}
+            modelSize={modelSize}
+            onChangeModelSize={setModelSize}
             settings={depthSettings}
             onChangeQuality={(q) => void handleChangeQuality(q)}
             onChangeSettings={setDepthSettings}
@@ -419,12 +436,14 @@ export default function App() {
               sampleWidth={pixels.width}
               sampleHeight={pixels.height}
               depthField={adjustedDepthField}
+              inpaintedBackdropDataUrl={activeAi?.inpaintedBackdropDataUrl ?? null}
               depthScale={depthScale}
               pointSize={pointSize}
               renderMode={renderMode}
               cameraMode={cameraMode}
               spatialEnabled={spatialEnabled}
               immersionMode={immersionMode}
+              sbsStereo={sbsStereo}
               positioningAngle={positioningAngle}
               positionProgress={positionProgress}
               buildProgress={buildProgress}
@@ -497,6 +516,17 @@ export default function App() {
               onToggleSpatial={() => setSpatialEnabled((prev) => !prev)}
               immersionMode={immersionMode}
               onChangeImmersionMode={setImmersionMode}
+              sbsStereo={sbsStereo}
+              onToggleSbsStereo={() => setSbsStereo((prev) => !prev)}
+              onEnterVR={() => {
+                void (async () => {
+                  const res = await viewportRef.current?.enterVR();
+                  if (res && !res.ok) {
+                    setVrNotice(res.message);
+                    window.setTimeout(() => setVrNotice(null), 5000);
+                  }
+                })();
+              }}
               autoParallax={autoParallax}
               onToggleAutoParallax={() => setAutoParallax((prev) => !prev)}
               depthScale={depthScale}
@@ -506,6 +536,19 @@ export default function App() {
               onResetCamera={() => viewportRef.current?.resetCamera()}
               onExportSnapshot={handleExportSnapshot}
             />
+
+            {sbsStereo && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none fixed inset-y-0 left-1/2 z-10 w-[1.5px] -translate-x-1/2 bg-white/30"
+              />
+            )}
+
+            {vrNotice && (
+              <div className="pointer-events-none fixed top-[64px] left-1/2 z-30 -translate-x-1/2 rounded-full border border-white/20 bg-black/75 px-4 py-2 text-[12px] text-white backdrop-blur-md">
+                {vrNotice}
+              </div>
+            )}
           </main>
         )}
       </div>
