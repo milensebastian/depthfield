@@ -40,21 +40,22 @@ function projectPixelToFlatGround(
   depthScale: number,
 ): [number, number, number] {
   const clampedD = clamp01(d);
-  // Real reciprocal disparity curve flattens ground/shore/water into a crisp
-  // horizontal plane while keeping vertical mountains & fences upright.
-  const dMin = 0.28;
-  const dRange = Math.max(0.45, Math.min(1.6, depthScale * 0.44));
+  // Keep perspective expansion bounded (zFar/zNear <= ~2.0x) even at max depth
+  // slider so the sky never flares into a trapezoid funnel and mountain ridges
+  // stay crisp and spike-free while the shore/water remains naturally horizontal.
+  const dMin = 0.62;
+  const dRange = Math.max(0.24, Math.min(0.68, depthScale * 0.22));
   const zCam = 1.0 / (dMin + clampedD * dRange);
   const zFar = 1.0 / dMin;
   const zNear = 1.0 / (dMin + dRange);
   const zMid = (zFar + zNear) * 0.5;
 
-  const focal = 0.88;
+  const focal = 0.92;
   const scale = planeWidth / Math.max(0.5, (aspect * zMid) / focal);
 
   const worldX = ((u - 0.5) * aspect * zCam) / focal * scale;
   const worldY = ((0.5 - v) * zCam) / focal * scale;
-  const worldZ = (zMid - zCam) * scale * 0.92;
+  const worldZ = (zMid - zCam) * scale * 1.35;
   return [worldX, worldY, worldZ];
 }
 

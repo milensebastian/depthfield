@@ -63,7 +63,7 @@ export default function App() {
   const [modelSize, setModelSize] = useState<"small" | "base">("small");
   const [sbsStereo, setSbsStereo] = useState(false);
   const [freeWalk, setFreeWalk] = useState(false);
-  const [flatGround, setFlatGround] = useState(true);
+  const [flatGround, setFlatGround] = useState(false);
   const [vrNotice, setVrNotice] = useState<string | null>(null);
   const [aiStatus, setAiStatus] = useState<string | null>(null);
   const [aiDepthState, setAiDepthState] = useState<{
