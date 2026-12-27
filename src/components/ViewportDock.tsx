@@ -49,6 +49,10 @@ interface ViewportDockProps {
   onChangeImmersionMode: (mode: ImmersionMode) => void;
   sbsStereo: boolean;
   onToggleSbsStereo: () => void;
+  freeWalk: boolean;
+  onToggleFreeWalk: () => void;
+  flatGround: boolean;
+  onToggleFlatGround: () => void;
   onEnterVR: () => void;
   autoParallax: boolean;
   onToggleAutoParallax: () => void;
@@ -290,8 +294,34 @@ export function ViewportDock(props: ViewportDockProps) {
                 />
               </label>
 
-              {/* VR & SBS 3D Stereo */}
+              {/* Walk, VR & SBS 3D Stereo */}
               <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={props.onToggleFlatGround}
+                  aria-pressed={props.flatGround}
+                  title="Perspective pinhole unprojection — flattens ground/water into horizontal land"
+                  className={`rounded-full px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors ${
+                    props.flatGround
+                      ? "bg-white text-[#0b0c10]"
+                      : "bg-white/[0.08] text-white/75 hover:bg-white/[0.18] hover:text-white"
+                  }`}
+                >
+                  Flat Land
+                </button>
+                <button
+                  type="button"
+                  onClick={props.onToggleFreeWalk}
+                  aria-pressed={props.freeWalk}
+                  title="Walk inside the scene with full downward look (WASD + Drag)"
+                  className={`rounded-full px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors ${
+                    props.freeWalk
+                      ? "bg-white text-[#0b0c10]"
+                      : "bg-white/[0.08] text-white/75 hover:bg-white/[0.18] hover:text-white"
+                  }`}
+                >
+                  Walk
+                </button>
                 <button
                   type="button"
                   onClick={props.onToggleSbsStereo}

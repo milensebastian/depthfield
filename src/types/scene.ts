@@ -54,9 +54,9 @@ export interface DepthSettings {
 }
 
 export const DEPTH_QUALITY_WIDTH: Record<DepthQuality, number> = {
-  fast: 512,
-  high: 960,
-  ultra: 1280,
+  fast: 640,
+  high: 1280,
+  ultra: 1920,
 };
 
 export const SAMPLE_PHOTOS: SamplePhotoItem[] = [

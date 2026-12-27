@@ -46,6 +46,8 @@ export interface SpatialViewportProps {
   spatialEnabled: boolean;
   immersionMode: ImmersionMode;
   sbsStereo?: boolean;
+  freeWalk?: boolean;
+  flatGround?: boolean;
   positioningAngle: PositioningAngle;
   positionProgress: number; // 0..1 (Stage 3 pixel flight)
   buildProgress: number; // 0..1 (Stage 4 mesh construction)
@@ -346,11 +348,15 @@ const MESH_FRAGMENT_SHADER = /* glsl */ `
     float corner = mix(0.052, 0.072, uImmersive);
     float sd = sdRoundedBox(p, halfSize, corner);
 
-    // Razor-smooth feathered rounded window; ethereal dissolve in Immersive mode
-    float featherOuter = mix(0.002, 0.018, uImmersive);
-    float featherInner = mix(0.012, 0.115, uImmersive);
-    float portalAlpha = smoothstep(featherOuter, -featherInner, sd);
-    if (portalAlpha < 0.01) discard;
+    // Disable portal crop completely in Flat Land / Walk mode (uPortalWindow == 0 && uImmersive == 0)
+    // so close foreground objects (like fence posts & grass edges) are never sliced off.
+    float portalAlpha = 1.0;
+    if (uPortalWindow > 0.5 || uImmersive > 0.001) {
+      float featherOuter = mix(0.002, 0.018, uImmersive);
+      float featherInner = mix(0.012, 0.115, uImmersive);
+      portalAlpha = smoothstep(featherOuter, -featherInner, sd);
+      if (portalAlpha < 0.01) discard;
+    }
 
     // Coordinated left-to-right pearlescent optical focus sweep during Stage 4
     float scanCoord = vUv.x * 0.88 + vUv.y * 0.12;
@@ -928,8 +934,8 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
         // Smooth high-frequency brightness spikes out of 3D vertex geometry so walls stay straight
         const geoDepthField = smoothMeshDepthField(p.depthField, p.sampleWidth, p.sampleHeight);
 
-        // Ultra-dense micro-pixel cloud (up to 1280 cols = ~700k–900k+ individual points on GPU)
-        const maxPointCols = isSoftwareGl ? 320 : 1280;
+        // Full native micro-pixel cloud (up to 1920 cols = ~2M individual points in ultra)
+        const maxPointCols = isSoftwareGl ? 360 : 1920;
         const pointStep = Math.max(1, Math.ceil(p.sampleWidth / maxPointCols));
         const cloud = computePointCloudData(
           p.rgba,
@@ -939,6 +945,7 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
           pointStep,
           PLANE_WIDTH,
           p.depthScale,
+          Boolean(p.flatGround),
         );
         const ptUvs = new Float32Array(cloud.count * 2);
         let uvPtr = 0;
@@ -1057,8 +1064,8 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
           }
         }
 
-        // Indexed displaced spatial relief mesh
-        const targetMeshWidth = isSoftwareGl ? 192 : 268;
+        // High-density indexed displaced spatial relief mesh (crisp edges & silhouettes)
+        const targetMeshWidth = isSoftwareGl ? 220 : 480;
         const meshDepth = downsampleDepthField(
           geoDepthField,
           p.sampleWidth,
@@ -1073,6 +1080,7 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
             planeWidth: PLANE_WIDTH,
             depthScale: p.depthScale,
             edgeStretchLimit: 0.18,
+            flatGround: Boolean(p.flatGround),
           },
         );
         const mGeo = new THREE.BufferGeometry();
@@ -1177,7 +1185,13 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
         const activeImmersive =
           p.stage === "explore" && p.cameraMode === "explore" ? immersiveAmt : 0.0;
         const isPortalWindow =
-          p.stage === "explore" && p.cameraMode === "explore" && immersiveAmt < 0.35 ? 1.0 : 0.0;
+          p.stage === "explore" &&
+          p.cameraMode === "explore" &&
+          immersiveAmt < 0.35 &&
+          !p.flatGround &&
+          !p.freeWalk
+            ? 1.0
+            : 0.0;
 
         if (pointsMat && pointsObj) {
           pointsMat.uniforms.uProgress.value =
@@ -1188,7 +1202,8 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
           pointsMat.uniforms.uBuildActive.value = p.stage === "building" ? 1.0 : 0.0;
           pointsMat.uniforms.uSpatialAmount.value = activeSpatial;
           pointsMat.uniforms.uImmersive.value = activeImmersive;
-          pointsMat.uniforms.uUseRoundedMask.value = p.stage === "positioning" ? 0.0 : 1.0;
+          pointsMat.uniforms.uUseRoundedMask.value =
+            p.stage === "positioning" || p.flatGround || p.freeWalk ? 0.0 : 1.0;
           pointsMat.uniforms.uPortalWindow.value = isPortalWindow;
 
           const isHybrid = p.stage === "explore" && p.renderMode === "hybrid";
@@ -1572,42 +1587,63 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
             baseExplorePos.z += (desiredZ - baseExplorePos.z) * posSmooth;
           }
 
-          if (p.autoParallax && !isSoftwareGl && !isDraggingLook && keysDown.size === 0) {
+          if (p.autoParallax && !p.freeWalk && !isSoftwareGl && !isDraggingLook && keysDown.size === 0) {
             parallaxTime += dt * 0.6;
             targetParallaxX = Math.sin(parallaxTime) * 0.85;
             targetParallaxY = Math.sin(parallaxTime * 0.7) * 0.25;
           }
 
-          const clamped = clampExplorationCamera(baseExplorePos, {
-            minX: -PLANE_WIDTH * 0.42,
-            maxX: PLANE_WIDTH * 0.42,
-            minY: -2.0,
-            maxY: 2.2,
-            minZ: Math.max(2.6, p.depthScale * 0.62 + 1.2),
-            maxZ: Math.max(15.0, p.depthScale * 1.4 + 9.0),
-          });
+          const isWalk = Boolean(p.freeWalk);
+          const clamped = clampExplorationCamera(
+            baseExplorePos,
+            isWalk
+              ? {
+                  minX: -PLANE_WIDTH * 0.56,
+                  maxX: PLANE_WIDTH * 0.56,
+                  minY: -2.6,
+                  maxY: 2.8,
+                  minZ: -p.depthScale * 0.45,
+                  maxZ: Math.max(15.0, p.depthScale * 1.4 + 9.0),
+                }
+              : {
+                  minX: -PLANE_WIDTH * 0.42,
+                  maxX: PLANE_WIDTH * 0.42,
+                  minY: -2.0,
+                  maxY: 2.2,
+                  minZ: Math.max(2.6, p.depthScale * 0.62 + 1.2),
+                  maxZ: Math.max(15.0, p.depthScale * 1.4 + 9.0),
+                },
+          );
           baseExplorePos.set(clamped.x, clamped.y, clamped.z);
 
-          const parallaxScale = 0.28 + 0.72 * spatialAmt;
-          camera.position.set(
-            baseExplorePos.x + headParallaxX * parallaxScale,
-            baseExplorePos.y + headParallaxY * parallaxScale,
-            baseExplorePos.z,
-          );
-
-          // Gently look toward the spatial focal center so foreground objects glide across background
-          _lookAtTarget.set(
-            baseExplorePos.x * 0.22,
-            baseExplorePos.y * 0.22,
-            p.depthScale * 0.14 * spatialAmt,
-          );
-          camera.lookAt(_lookAtTarget);
-
-          if (Math.abs(fpYaw) > 0.0005 || Math.abs(fpPitch) > 0.0005) {
+          if (isWalk) {
+            // Free-walk camera: no forced center pull so you can step past the fence
+            // and tilt straight down (-76°) to look directly at the water below you.
+            camera.position.copy(baseExplorePos);
             _euler.set(fpPitch, fpYaw, 0, "YXZ");
-            camera.quaternion.multiply(
-              new THREE.Quaternion().setFromEuler(_euler),
+            camera.quaternion.setFromEuler(_euler);
+          } else {
+            const parallaxScale = 0.28 + 0.72 * spatialAmt;
+            camera.position.set(
+              baseExplorePos.x + headParallaxX * parallaxScale,
+              baseExplorePos.y + headParallaxY * parallaxScale,
+              baseExplorePos.z,
             );
+
+            // Gently look toward the spatial focal center so foreground objects glide across background
+            _lookAtTarget.set(
+              baseExplorePos.x * 0.22,
+              baseExplorePos.y * 0.22,
+              p.depthScale * 0.14 * spatialAmt,
+            );
+            camera.lookAt(_lookAtTarget);
+
+            if (Math.abs(fpYaw) > 0.0005 || Math.abs(fpPitch) > 0.0005) {
+              _euler.set(fpPitch, fpYaw, 0, "YXZ");
+              camera.quaternion.multiply(
+                new THREE.Quaternion().setFromEuler(_euler),
+              );
+            }
           }
         }
 
@@ -1730,18 +1766,24 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
           const dy = e.clientY - lastPointerY;
           lastPointerX = e.clientX;
           lastPointerY = e.clientY;
-          fpTargetYaw = THREE.MathUtils.clamp(fpTargetYaw - dx * 0.0032, -0.55, 0.55);
-          fpTargetPitch = THREE.MathUtils.clamp(fpTargetPitch - dy * 0.0028, -0.38, 0.38);
+          if (propsRef.current.freeWalk) {
+            fpTargetYaw = THREE.MathUtils.clamp(fpTargetYaw - dx * 0.0042, -1.65, 1.65);
+            fpTargetPitch = THREE.MathUtils.clamp(fpTargetPitch - dy * 0.0042, -1.32, 1.10);
+          } else {
+            fpTargetYaw = THREE.MathUtils.clamp(fpTargetYaw - dx * 0.0032, -0.55, 0.55);
+            fpTargetPitch = THREE.MathUtils.clamp(fpTargetPitch - dy * 0.0028, -0.38, 0.38);
+          }
           ensureLoopRunning();
         } else {
-          // Authentic Apple Vision Pro cursor-driven head-tracking parallax
-          const rect = renderer.domElement.getBoundingClientRect();
-          if (rect.width > 0 && rect.height > 0) {
-            const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-            const ny = -(((e.clientY - rect.top) / rect.height) * 2 - 1);
-            targetParallaxX = THREE.MathUtils.clamp(nx * 1.15, -1.25, 1.25);
-            targetParallaxY = THREE.MathUtils.clamp(ny * 0.62, -0.7, 0.7);
-            ensureLoopRunning();
+          if (!propsRef.current.freeWalk) {
+            const rect = renderer.domElement.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) {
+              const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+              const ny = -(((e.clientY - rect.top) / rect.height) * 2 - 1);
+              targetParallaxX = THREE.MathUtils.clamp(nx * 1.15, -1.25, 1.25);
+              targetParallaxY = THREE.MathUtils.clamp(ny * 0.62, -0.7, 0.7);
+              ensureLoopRunning();
+            }
           }
         }
       };
@@ -1986,10 +2028,10 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
       };
     }, []);
 
-    // Rebuild 3D geometry only when image pixels, depth field, or depthScale changes
+    // Rebuild 3D geometry only when image pixels, depth field, depthScale, or projection mode changes
     useEffect(() => {
       apiRef.current?.rebuildGeometry();
-    }, [props.photo.dataUrl, props.rgba, props.sampleWidth, props.sampleHeight, props.depthField, props.depthScale]);
+    }, [props.photo.dataUrl, props.rgba, props.sampleWidth, props.sampleHeight, props.depthField, props.depthScale, props.flatGround]);
 
     // Sync uniforms, visibility, playback, and camera/spatial modes cleanly
     useEffect(() => {

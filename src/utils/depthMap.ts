@@ -18,6 +18,44 @@ export interface MeshBuildOptions {
   planeWidth: number;
   depthScale: number;
   edgeStretchLimit?: number;
+  flatGround?: boolean;
+}
+
+/**
+ * Shared perspective pinhole unprojection helper.
+ *
+ * Converts normalized inverse depth (disparity) d in [0, 1] (1 = near, 0 = far)
+ * into positive camera-space distance Z = 1 / (a + b * d) and back-projects
+ * (u, v) through a pinhole camera. Because a flat horizontal ground/water plane
+ * has disparity proportional to (v - v_horizon), multiplying (0.5 - v) * Z
+ * cancels out to a nearly constant Y — snapping the sloped 2.5D ramp into flat
+ * horizontal land while keeping vertical mountains & fences upright.
+ */
+function projectPixelToFlatGround(
+  u: number,
+  v: number,
+  d: number,
+  aspect: number,
+  planeWidth: number,
+  depthScale: number,
+): [number, number, number] {
+  const clampedD = clamp01(d);
+  // Real reciprocal disparity curve flattens ground/shore/water into a crisp
+  // horizontal plane while keeping vertical mountains & fences upright.
+  const dMin = 0.28;
+  const dRange = Math.max(0.45, Math.min(1.6, depthScale * 0.44));
+  const zCam = 1.0 / (dMin + clampedD * dRange);
+  const zFar = 1.0 / dMin;
+  const zNear = 1.0 / (dMin + dRange);
+  const zMid = (zFar + zNear) * 0.5;
+
+  const focal = 0.88;
+  const scale = planeWidth / Math.max(0.5, (aspect * zMid) / focal);
+
+  const worldX = ((u - 0.5) * aspect * zCam) / focal * scale;
+  const worldY = ((0.5 - v) * zCam) / focal * scale;
+  const worldZ = (zMid - zCam) * scale * 0.92;
+  return [worldX, worldY, worldZ];
 }
 
 export interface MeshGeometryData {
@@ -1159,6 +1197,7 @@ export function buildDepthMeshGeometryData(
   const planeHeight = planeWidth / Math.max(0.25, aspect);
   const depthScale = options.depthScale;
   const stretchLimit = options.edgeStretchLimit ?? 0.22;
+  const flatGround = Boolean(options.flatGround);
 
   const count = width * height;
   const positions = new Float32Array(count * 3);
@@ -1168,18 +1207,22 @@ export function buildDepthMeshGeometryData(
 
   for (let y = 0; y < height; y++) {
     const v = height > 1 ? y / (height - 1) : 0.5;
-    const worldY = (0.5 - v) * planeHeight;
+    const orthoY = (0.5 - v) * planeHeight;
     for (let x = 0; x < width; x++) {
       const u = width > 1 ? x / (width - 1) : 0.5;
       const idx = y * width + x;
       const d = depthField[idx] ?? 0;
 
-      const z = (d - 0.35) * depthScale;
-      const worldX = (u - 0.5) * planeWidth;
-
-      positions[idx * 3] = worldX;
-      positions[idx * 3 + 1] = worldY;
-      positions[idx * 3 + 2] = z;
+      if (flatGround) {
+        const [px, py, pz] = projectPixelToFlatGround(u, v, d, aspect, planeWidth, depthScale);
+        positions[idx * 3] = px;
+        positions[idx * 3 + 1] = py;
+        positions[idx * 3 + 2] = pz;
+      } else {
+        positions[idx * 3] = (u - 0.5) * planeWidth;
+        positions[idx * 3 + 1] = orthoY;
+        positions[idx * 3 + 2] = (d - 0.35) * depthScale;
+      }
 
       uvs[idx * 2] = u;
       uvs[idx * 2 + 1] = 1 - v;
@@ -1221,8 +1264,24 @@ export function buildDepthMeshGeometryData(
         Math.abs(dB - dD),
         Math.abs(dC - dD),
       );
-      if (diagMax > Math.max(0.32, stretchLimit * 1.9)) {
+      if (diagMax > Math.max(0.26, stretchLimit * 1.5)) {
         continue;
+      }
+
+      // World-space edge-length rejection prevents stretched silhouette needles
+      // on distant mountains/trees under perspective unprojection.
+      if (flatGround) {
+        const ax = positions[a * 3], ay = positions[a * 3 + 1], az = positions[a * 3 + 2];
+        const bx = positions[b * 3], by = positions[b * 3 + 1], bz = positions[b * 3 + 2];
+        const cx = positions[c * 3], cy = positions[c * 3 + 1], cz = positions[c * 3 + 2];
+        const maxLen = Math.max(
+          Math.hypot(bx - ax, by - ay, bz - az),
+          Math.hypot(cx - ax, cy - ay, cz - az),
+          Math.hypot(bx - cx, by - cy, bz - cz),
+        );
+        if (maxLen > 0.38) {
+          continue;
+        }
       }
 
       indices[ptr++] = a;
@@ -1256,6 +1315,7 @@ export function computePointCloudData(
   sampleStep: number,
   planeWidth: number,
   depthScale: number,
+  flatGround = false,
 ): PointCloudData {
   const step = Math.max(1, Math.floor(sampleStep));
   const aspect = width / Math.max(1, height);
@@ -1272,27 +1332,44 @@ export function computePointCloudData(
   const depths = new Float32Array(count);
   const pointScales = new Float32Array(count);
 
+  const invW = width > 1 ? 1 / (width - 1) : 0;
+  const invH = height > 1 ? 1 / (height - 1) : 0;
+  const jitterU = step * invW * 0.34;
+  const jitterV = step * invH * 0.34;
+
   let outIdx = 0;
   for (let y = 0; y < height; y += step) {
-    const v = height > 1 ? y / (height - 1) : 0.5;
-    const flatY = (0.5 - v) * planeHeight;
+    const vBase = height > 1 ? y / (height - 1) : 0.5;
     for (let x = 0; x < width; x += step) {
-      const u = width > 1 ? x / (width - 1) : 0.5;
+      // Deterministic sub-pixel blue-noise-like jitter eliminates regular-grid moiré
+      const h1 = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
+      const h2 = Math.sin(x * 39.3468 + y * 11.135) * 24634.6345;
+      const jx = (h1 - Math.floor(h1) - 0.5) * 2 * jitterU;
+      const jy = (h2 - Math.floor(h2) - 0.5) * 2 * jitterV;
+      const u = clamp01((width > 1 ? x / (width - 1) : 0.5) + jx);
+      const v = clamp01(vBase + jy);
+
       const flatX = (u - 0.5) * planeWidth;
+      const flatY = (0.5 - v) * planeHeight;
 
       const srcIdx = y * width + x;
       const p = srcIdx * 4;
       const d = depthField[srcIdx] ?? 0;
 
-      const targetZ = (d - 0.35) * depthScale;
-
       flatPositions[outIdx * 3] = flatX;
       flatPositions[outIdx * 3 + 1] = flatY;
       flatPositions[outIdx * 3 + 2] = 0;
 
-      targetPositions[outIdx * 3] = flatX;
-      targetPositions[outIdx * 3 + 1] = flatY;
-      targetPositions[outIdx * 3 + 2] = targetZ;
+      if (flatGround) {
+        const [tx, ty, tz] = projectPixelToFlatGround(u, v, d, aspect, planeWidth, depthScale);
+        targetPositions[outIdx * 3] = tx;
+        targetPositions[outIdx * 3 + 1] = ty;
+        targetPositions[outIdx * 3 + 2] = tz;
+      } else {
+        targetPositions[outIdx * 3] = flatX;
+        targetPositions[outIdx * 3 + 1] = flatY;
+        targetPositions[outIdx * 3 + 2] = (d - 0.35) * depthScale;
+      }
 
       colors[outIdx * 3] = rgba[p] / 255;
       colors[outIdx * 3 + 1] = rgba[p + 1] / 255;

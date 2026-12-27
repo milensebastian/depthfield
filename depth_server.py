@@ -249,8 +249,8 @@ class Handler(BaseHTTPRequestHandler):
             body = self.rfile.read(length)
             data = json.loads(body.decode("utf-8"))
             data_url = str(data.get("imageDataUrl", ""))
-            width = max(16, min(1600, int(data.get("width", 640))))
-            height = max(16, min(1600, int(data.get("height", 360))))
+            width = max(16, min(2560, int(data.get("width", 640))))
+            height = max(16, min(2560, int(data.get("height", 360))))
             model_size = str(data.get("modelSize", "small")).lower()
             with_inpaint = bool(data.get("inpaint", True))
 

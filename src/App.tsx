@@ -61,6 +61,8 @@ export default function App() {
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [modelSize, setModelSize] = useState<"small" | "base">("small");
   const [sbsStereo, setSbsStereo] = useState(false);
+  const [freeWalk, setFreeWalk] = useState(false);
+  const [flatGround, setFlatGround] = useState(true);
   const [vrNotice, setVrNotice] = useState<string | null>(null);
   const [aiDepthState, setAiDepthState] = useState<{
     photoKey: string;
@@ -409,10 +411,10 @@ export default function App() {
             analysis={
               depthResult
                 ? {
-                    ...depthResult.summary,
-                    durationMs: activeAi ? activeAi.durationMs : depthResult.summary.durationMs,
-                    title: activeAi ? `${photo.name} · ${activeAi.model}` : depthResult.summary.title,
-                  }
+                  ...depthResult.summary,
+                  durationMs: activeAi ? activeAi.durationMs : depthResult.summary.durationMs,
+                  title: activeAi ? `${photo.name} · ${activeAi.model}` : depthResult.summary.title,
+                }
                 : null
             }
             quality={quality}
@@ -444,6 +446,8 @@ export default function App() {
               spatialEnabled={spatialEnabled}
               immersionMode={immersionMode}
               sbsStereo={sbsStereo}
+              freeWalk={freeWalk}
+              flatGround={flatGround}
               positioningAngle={positioningAngle}
               positionProgress={positionProgress}
               buildProgress={buildProgress}
@@ -518,6 +522,10 @@ export default function App() {
               onChangeImmersionMode={setImmersionMode}
               sbsStereo={sbsStereo}
               onToggleSbsStereo={() => setSbsStereo((prev) => !prev)}
+              freeWalk={freeWalk}
+              onToggleFreeWalk={() => setFreeWalk((prev) => !prev)}
+              flatGround={flatGround}
+              onToggleFlatGround={() => setFlatGround((prev) => !prev)}
               onEnterVR={() => {
                 void (async () => {
                   const res = await viewportRef.current?.enterVR();
