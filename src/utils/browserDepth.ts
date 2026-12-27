@@ -47,25 +47,36 @@ async function getDepthPipeline(
     const hasWebGpu = typeof navigator !== "undefined" && "gpu" in navigator;
     onStatus?.(
       hasWebGpu
-        ? `Loading Depth Anything V2 ${modelSize} (WebGPU)...`
-        : `Loading Depth Anything V2 ${modelSize} (WASM)...`,
+        ? `Loading AI depth (${modelSize}, WebGPU)...`
+        : `Loading AI depth (${modelSize}, WASM)...`,
     );
+
+    const progress_callback = (info: { status?: string; progress?: number; file?: string }) => {
+      if (info?.status === "progress" && typeof info.progress === "number") {
+        onStatus?.(`Downloading AI model (${Math.round(info.progress)}%)...`);
+      } else if (info?.status === "ready") {
+        onStatus?.(`Running AI depth (${modelSize})...`);
+      }
+    };
 
     if (hasWebGpu) {
       try {
         const pipe = await pipeline("depth-estimation", modelId, {
           device: "webgpu",
+          dtype: "fp16",
+          progress_callback,
         });
         cachedPipeline = pipe;
         return pipe;
       } catch {
-        // Fallback smoothly to WASM if WebGPU fails on this browser/GPU.
         onStatus?.(`Switching to WASM backend...`);
       }
     }
 
     const pipe = await pipeline("depth-estimation", modelId, {
       device: "wasm",
+      dtype: "q8",
+      progress_callback,
     });
     cachedPipeline = pipe;
     return pipe;

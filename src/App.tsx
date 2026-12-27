@@ -192,8 +192,11 @@ export default function App() {
             model: result.model,
           });
         }
-      } catch {
-        if (!cancelled) setAiStatus(null);
+      } catch (err) {
+        if (!cancelled) {
+          const msg = err instanceof Error ? err.message : "Browser AI failed";
+          setAiStatus(`AI fallback (${msg.slice(0, 48)})`);
+        }
       }
     })();
 
