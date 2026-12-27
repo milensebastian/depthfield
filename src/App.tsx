@@ -22,6 +22,7 @@ import {
   type SamplePhotoItem,
 } from "./types/scene";
 import { applyDepthAdjustments, estimateDetailedDepth } from "./utils/depthMap";
+import { runBrowserDepthEstimation } from "./utils/browserDepth";
 import {
   extractSampledPixels,
   readPhotoFromFile,
@@ -64,6 +65,7 @@ export default function App() {
   const [freeWalk, setFreeWalk] = useState(false);
   const [flatGround, setFlatGround] = useState(true);
   const [vrNotice, setVrNotice] = useState<string | null>(null);
+  const [aiStatus, setAiStatus] = useState<string | null>(null);
   const [aiDepthState, setAiDepthState] = useState<{
     photoKey: string;
     depth: Float32Array;
@@ -115,7 +117,9 @@ export default function App() {
     return { res, summary };
   }, [pixels, photo, quality, depthSettings.perspective, depthSettings.haze]);
 
-  // Automatic local GPU upgrade via Depth Anything V2 Small/Base (/api/depth)
+  // Automatic AI depth upgrade:
+  // 1. Local GPU Python server (/api/depth) when running locally (~0.5s CUDA FP16)
+  // 2. In-browser Depth Anything V2 (Transformers.js WebGPU/WASM) automatically on Vercel!
   useEffect(() => {
     if (!photo || !pixels) return;
     const photoKey = `${photo.name}:${pixels.width}x${pixels.height}:${modelSize}:${photo.dataUrl.length}`;
@@ -123,6 +127,7 @@ export default function App() {
 
     let cancelled = false;
     void (async () => {
+      // First try local GPU Python server (/api/depth).
       try {
         const res = await fetch("/api/depth", {
           method: "POST",
@@ -135,29 +140,60 @@ export default function App() {
             inpaint: true,
           }),
         });
-        if (!res.ok || cancelled) return;
-        const json = await res.json();
-        if (!json.ok || !json.depthFloat32Base64 || cancelled) return;
-
-        const bin = atob(json.depthFloat32Base64 as string);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) {
-          bytes[i] = bin.charCodeAt(i);
+        if (res.ok && !cancelled) {
+          const json = await res.json();
+          if (json.ok && json.depthFloat32Base64 && !cancelled) {
+            const bin = atob(json.depthFloat32Base64 as string);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) {
+              bytes[i] = bin.charCodeAt(i);
+            }
+            const floatDepth = new Float32Array(bytes.buffer);
+            if (floatDepth.length === pixels.width * pixels.height && !cancelled) {
+              setAiStatus(null);
+              setAiDepthState({
+                photoKey,
+                depth: floatDepth,
+                inpaintedBackdropDataUrl: json.inpaintedBackdropDataUrl ?? null,
+                width: pixels.width,
+                height: pixels.height,
+                durationMs: Number(json.durationMs) || 0,
+                model: String(json.model || "Depth Anything V2 Small"),
+              });
+              return;
+            }
+          }
         }
-        const floatDepth = new Float32Array(bytes.buffer);
-        if (floatDepth.length === pixels.width * pixels.height && !cancelled) {
+      } catch {
+        // Proceed cleanly to in-browser AI fallback.
+      }
+
+      // No local Python GPU server (e.g., deployed on Vercel): run real Depth Anything V2 in browser!
+      if (cancelled) return;
+      try {
+        const result = await runBrowserDepthEstimation(
+          photo.dataUrl,
+          pixels.width,
+          pixels.height,
+          modelSize,
+          (msg) => {
+            if (!cancelled) setAiStatus(msg);
+          },
+        );
+        if (!cancelled) {
+          setAiStatus(null);
           setAiDepthState({
             photoKey,
-            depth: floatDepth,
-            inpaintedBackdropDataUrl: json.inpaintedBackdropDataUrl ?? null,
-            width: pixels.width,
-            height: pixels.height,
-            durationMs: Number(json.durationMs) || 0,
-            model: String(json.model || "Depth Anything V2 Small"),
+            depth: result.depth,
+            inpaintedBackdropDataUrl: null,
+            width: result.width,
+            height: result.height,
+            durationMs: result.durationMs,
+            model: result.model,
           });
         }
       } catch {
-        // Silently keep instant classical CV depth if Python GPU server is offline.
+        if (!cancelled) setAiStatus(null);
       }
     })();
 
@@ -413,7 +449,11 @@ export default function App() {
                 ? {
                   ...depthResult.summary,
                   durationMs: activeAi ? activeAi.durationMs : depthResult.summary.durationMs,
-                  title: activeAi ? `${photo.name} · ${activeAi.model}` : depthResult.summary.title,
+                  title: aiStatus
+                    ? `${photo.name} · ${aiStatus}`
+                    : activeAi
+                      ? `${photo.name} · ${activeAi.model}`
+                      : depthResult.summary.title,
                 }
                 : null
             }
