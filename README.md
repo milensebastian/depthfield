@@ -2,7 +2,7 @@
 
 Transform a **single ordinary photograph** into an interactive Apple Vision Pro-style **2.5D spatial scene** with high-density micro-pixels, depth-ray 3D placement animation, optical focus sweep reconstruction, and local GPU monocular depth estimation.
 
-Runs **100% locally** — no external inference APIs or API keys required.
+Runs **100% locally**
 
 ---
 
