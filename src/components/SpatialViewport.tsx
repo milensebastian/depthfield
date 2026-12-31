@@ -1299,9 +1299,14 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
               vec3 col = mix(texA, texB, 0.32);
               vec3 matched = mix(uAvgColor, col, 0.92);
 
+              // Feather ALL outer edges softly (left, right, near, and especially far back horizon)
+              // so the extended grass/floor dissolves seamlessly into the atmosphere with zero hard lines.
               float radialX = abs(vUv.x - 0.5) * 2.0;
-              float outerFade = (1.0 - smoothstep(0.68, 1.0, radialX)) * smoothstep(0.0, 0.14, vUv.y);
-              vec3 finalCol = mix(uFadeColor, matched, mix(0.45, 1.0, outerFade));
+              float sideFade = 1.0 - smoothstep(0.45, 0.96, radialX);
+              float nearFade = smoothstep(0.0, 0.14, vUv.y);
+              float backFade = 1.0 - smoothstep(0.58, 0.98, vUv.y);
+              float outerFade = sideFade * nearFade * backFade;
+              vec3 finalCol = mix(uFadeColor, matched, mix(0.55, 1.0, backFade));
               float alpha = uOpacity * outerFade * dotMask;
               if (alpha < 0.015) discard;
               gl_FragColor = vec4(finalCol, alpha);
@@ -1314,7 +1319,7 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
         });
         groundExtObj = new THREE.Mesh(gGeo, groundExtMat);
         groundExtObj.rotation.x = -Math.PI / 2;
-        groundExtObj.position.set(0, avgBottomY - 0.005, avgBottomZ + gDepth * 0.5 - 2.5);
+        groundExtObj.position.set(0, avgBottomY - 0.005, avgBottomZ + gDepth * 0.5 - 8.5);
         groundExtObj.renderOrder = 0;
         groundExtObj.visible = Boolean(p.flatGround);
         reconstructionGroup.add(groundExtObj);
