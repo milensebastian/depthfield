@@ -1335,8 +1335,10 @@ export function computePointCloudData(
 
   const invW = width > 1 ? 1 / (width - 1) : 0;
   const invH = height > 1 ? 1 / (height - 1) : 0;
-  const jitterU = step * invW * 0.34;
-  const jitterV = step * invH * 0.34;
+  // Stronger blue-noise-like jitter breaks up straight grid rows/cols completely
+  // so perspective bending never produces wavy moiré interference bands.
+  const jitterU = step * invW * 0.62;
+  const jitterV = step * invH * 0.62;
 
   let outIdx = 0;
   for (let y = 0; y < height; y += step) {

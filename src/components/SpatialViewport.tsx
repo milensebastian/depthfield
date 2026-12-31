@@ -540,6 +540,74 @@ function buildAmbientAuraTexture(
   return tex;
 }
 
+/**
+ * Extracts a seamless mirrored texture strip from the bottom (ground: grass,
+ * tiles, water, road, wood) or top (overhead: sky, clouds, ceiling) edge of
+ * the uploaded photograph, plus its average RGB tone for natural horizon blending.
+ */
+function buildSeamlessStripTexture(
+  rgba: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  region: "bottom" | "top",
+): { texture: THREE.DataTexture; avgColor: THREE.Color; aspect: number } {
+  const stripFrac = region === "top" ? 0.06 : 0.14;
+  const rows = Math.max(6, Math.min(128, Math.round(srcH * stripFrac)));
+  const yStart = region === "bottom" ? Math.max(0, srcH - rows) : 0;
+  const targetW = Math.min(512, srcW);
+  const out = new Uint8Array(targetW * rows * 4);
+
+  let sr = 0;
+  let sg = 0;
+  let sb = 0;
+  let count = 0;
+  const sx = srcW > 1 ? (srcW - 1) / Math.max(1, targetW - 1) : 0;
+
+  for (let ry = 0; ry < rows; ry++) {
+    const sy = Math.min(srcH - 1, yStart + ry);
+    // Flip vertically so Three.js UV origin (bottom-left) matches photo orientation
+    const dstY = rows - 1 - ry;
+    for (let dx = 0; dx < targetW; dx++) {
+      const ix = Math.min(srcW - 1, Math.round(dx * sx));
+      const srcIdx = (sy * srcW + ix) * 4;
+      const dstIdx = (dstY * targetW + dx) * 4;
+      const r = rgba[srcIdx];
+      const g = rgba[srcIdx + 1];
+      const b = rgba[srcIdx + 2];
+      out[dstIdx] = r;
+      out[dstIdx + 1] = g;
+      out[dstIdx + 2] = b;
+      out[dstIdx + 3] = 255;
+      sr += r;
+      sg += g;
+      sb += b;
+      count++;
+    }
+  }
+
+  const tex = new THREE.DataTexture(out, targetW, rows, THREE.RGBAFormat);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  // MirroredRepeatWrapping ensures grass, tiles, clouds, and ceilings join with zero hard seams.
+  tex.wrapS = THREE.MirroredRepeatWrapping;
+  tex.wrapT = THREE.MirroredRepeatWrapping;
+  tex.needsUpdate = true;
+
+  const inv = count > 0 ? 1 / count : 0;
+  // Pass SRGBColorSpace explicitly so Three.js converts accurately into linear
+  // shader space (matching texture2D() on DataTexture bit-for-bit!).
+  const avgColor = new THREE.Color().setRGB(
+    (sr * inv) / 255,
+    (sg * inv) / 255,
+    (sb * inv) / 255,
+    THREE.SRGBColorSpace,
+  );
+  // Real-world width / height ratio of this texture strip
+  const aspect = Math.max(1.0, srcW / Math.max(1, rows));
+  return { texture: tex, avgColor, aspect };
+}
+
 function createRoundedRectGuideGeometry(width: number, height: number, radius: number): THREE.BufferGeometry {
   const shape = new THREE.Shape();
   const hw = width * 0.5;
@@ -709,6 +777,12 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
       let raysMat: THREE.LineBasicMaterial | null = null;
       let backdropObj: THREE.Mesh | null = null;
       let backdropMat: THREE.ShaderMaterial | null = null;
+      let groundExtObj: THREE.Mesh | null = null;
+      let groundExtMat: THREE.ShaderMaterial | null = null;
+      let groundExtTex: THREE.DataTexture | null = null;
+      let skyExtObj: THREE.Mesh | null = null;
+      let skyExtMat: THREE.ShaderMaterial | null = null;
+      let skyExtTex: THREE.DataTexture | null = null;
 
       // Mutable animation & camera state
       let disposed = false;
@@ -799,6 +873,24 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
           backdropMat?.dispose();
           backdropObj = null;
           backdropMat = null;
+        }
+        if (groundExtObj) {
+          reconstructionGroup.remove(groundExtObj);
+          groundExtObj.geometry.dispose();
+          groundExtMat?.dispose();
+          groundExtTex?.dispose();
+          groundExtObj = null;
+          groundExtMat = null;
+          groundExtTex = null;
+        }
+        if (skyExtObj) {
+          reconstructionGroup.remove(skyExtObj);
+          skyExtObj.geometry.dispose();
+          skyExtMat?.dispose();
+          skyExtTex?.dispose();
+          skyExtObj = null;
+          skyExtMat = null;
+          skyExtTex = null;
         }
       }
 
@@ -1134,6 +1226,172 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
         fgMeshObj.renderOrder = 2;
         reconstructionGroup.add(fgMeshObj);
 
+        // Seamless Ground Extension Plane (matches grass, tiles, wood, water, sand, road)
+        // Attached flush at the bottom edge of the reconstructed mesh and extending beneath the viewer.
+        let bottomSumY = 0;
+        let bottomSumZ = 0;
+        let topSumY = 0;
+        let topSumZ = 0;
+        const mw = meshDepth.width;
+        const mh = meshDepth.height;
+        const sampleStrideX = Math.max(1, Math.floor(mw / 32));
+        let edgeCount = 0;
+        for (let x = 0; x < mw; x += sampleStrideX) {
+          const bIdx = ((mh - 1) * mw + x) * 3;
+          const tIdx = x * 3;
+          bottomSumY += meshData.positions[bIdx + 1];
+          bottomSumZ += meshData.positions[bIdx + 2];
+          topSumY += meshData.positions[tIdx + 1];
+          topSumZ += meshData.positions[tIdx + 2];
+          edgeCount++;
+        }
+        const avgBottomY = edgeCount > 0 ? bottomSumY / edgeCount : -planeH * 0.5;
+        const avgBottomZ = edgeCount > 0 ? bottomSumZ / edgeCount : 0;
+        const avgTopY = edgeCount > 0 ? topSumY / edgeCount : planeH * 0.5;
+        const avgTopZ = edgeCount > 0 ? topSumZ / edgeCount : -p.depthScale * 0.5;
+
+        const gStrip = buildSeamlessStripTexture(p.rgba, p.sampleWidth, p.sampleHeight, "bottom");
+        groundExtTex = gStrip.texture;
+        const gWidth = PLANE_WIDTH * 8.0;
+        const gDepth = 56.0;
+        const tileWorldW = PLANE_WIDTH * 0.92;
+        const tileWorldH = tileWorldW / gStrip.aspect;
+        const repeatX = gWidth / Math.max(0.5, tileWorldW);
+        const repeatZ = gDepth / Math.max(0.5, tileWorldH);
+        const gGeo = new THREE.PlaneGeometry(gWidth, gDepth, 1, 1);
+        groundExtMat = new THREE.ShaderMaterial({
+          uniforms: {
+            uStripMap: { value: groundExtTex },
+            uFadeColor: { value: gStrip.avgColor.clone() },
+            uAvgColor: { value: gStrip.avgColor.clone() },
+            uRepeat: { value: new THREE.Vector2(repeatX, repeatZ) },
+            uOpacity: { value: p.flatGround ? 1.0 : 0.0 },
+            uPixelMode: { value: p.renderMode === "points" ? 1.0 : 0.0 },
+          },
+          vertexShader: /* glsl */ `
+            varying vec2 vUv;
+            void main() {
+              vUv = uv;
+              gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+            }
+          `,
+          fragmentShader: /* glsl */ `
+            uniform sampler2D uStripMap;
+            uniform vec3 uFadeColor;
+            uniform vec3 uAvgColor;
+            uniform vec2 uRepeat;
+            uniform float uOpacity;
+            uniform float uPixelMode;
+            varying vec2 vUv;
+            void main() {
+              vec2 uvBase = vUv;
+              float dotMask = 1.0;
+              if (uPixelMode > 0.5) {
+                // Non-repeating photographic micro-grain (zero moiré interference waves!)
+                float n = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+                dotMask = mix(0.84, 1.0, n);
+              }
+              // Exact 1:1 isotropic world-meter UV scale prevents grass/tile stretching.
+              vec2 uvA = vec2(uvBase.x * uRepeat.x, (1.0 - uvBase.y) * uRepeat.y);
+              vec2 uvB = vec2(uvBase.x * uRepeat.x * 0.53 + 0.37, (1.0 - uvBase.y) * uRepeat.y * 0.53 + 0.19);
+              vec3 texA = texture2D(uStripMap, uvA).rgb;
+              vec3 texB = texture2D(uStripMap, uvB).rgb;
+              vec3 col = mix(texA, texB, 0.32);
+              vec3 matched = mix(uAvgColor, col, 0.92);
+
+              float radialX = abs(vUv.x - 0.5) * 2.0;
+              float outerFade = (1.0 - smoothstep(0.68, 1.0, radialX)) * smoothstep(0.0, 0.14, vUv.y);
+              vec3 finalCol = mix(uFadeColor, matched, mix(0.45, 1.0, outerFade));
+              float alpha = uOpacity * outerFade * dotMask;
+              if (alpha < 0.015) discard;
+              gl_FragColor = vec4(finalCol, alpha);
+              #include <colorspace_fragment>
+            }
+          `,
+          transparent: true,
+          depthWrite: true,
+          side: THREE.DoubleSide,
+        });
+        groundExtObj = new THREE.Mesh(gGeo, groundExtMat);
+        groundExtObj.rotation.x = -Math.PI / 2;
+        groundExtObj.position.set(0, avgBottomY - 0.005, avgBottomZ + gDepth * 0.5 - 2.5);
+        groundExtObj.renderOrder = 0;
+        groundExtObj.visible = Boolean(p.flatGround);
+        reconstructionGroup.add(groundExtObj);
+
+        // Full 360° Seamless Sky / Ceiling Canopy Sphere (zero black horizon gap!)
+        const sStrip = buildSeamlessStripTexture(p.rgba, p.sampleWidth, p.sampleHeight, "top");
+        skyExtTex = sStrip.texture;
+        const zenithCol = sStrip.avgColor.clone().multiplyScalar(0.92);
+        const horizonCol = sStrip.avgColor.clone().lerp(new THREE.Color().setRGB(0.86, 0.92, 0.98, THREE.SRGBColorSpace), 0.12);
+        const skyGeo = new THREE.SphereGeometry(58, 40, 24);
+        skyExtMat = new THREE.ShaderMaterial({
+          uniforms: {
+            uStripMap: { value: skyExtTex },
+            uHorizonColor: { value: horizonCol },
+            uZenithColor: { value: zenithCol },
+            uGroundColor: { value: gStrip.avgColor.clone().multiplyScalar(0.85) },
+            uOpacity: { value: p.flatGround ? 1.0 : 0.0 },
+            uPixelMode: { value: p.renderMode === "points" ? 1.0 : 0.0 },
+          },
+          vertexShader: /* glsl */ `
+            varying vec2 vUv;
+            varying vec3 vLocalDir;
+            void main() {
+              vUv = uv;
+              vLocalDir = normalize(position);
+              gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+            }
+          `,
+          fragmentShader: /* glsl */ `
+            uniform sampler2D uStripMap;
+            uniform vec3 uHorizonColor;
+            uniform vec3 uZenithColor;
+            uniform vec3 uGroundColor;
+            uniform float uOpacity;
+            uniform float uPixelMode;
+            varying vec2 vUv;
+            varying vec3 vLocalDir;
+            void main() {
+              vec2 sampleUv = vUv;
+              float dirY = vLocalDir.y;
+              float dotMask = 1.0;
+              if (uPixelMode > 0.5) {
+                // Non-repeating photographic micro-grain across the 360° sky/ceiling dome (zero moiré!)
+                float n = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+                dotMask = mix(0.86, 1.0, n);
+              }
+              float y = dirY;
+              vec3 finalCol;
+              if (y >= 0.0) {
+                float elev = clamp(y, 0.0, 1.0);
+                // Smoothly blend top-edge color (zero hard mountain-tip ghosts!)
+                vec3 grad = mix(uHorizonColor, uZenithColor, pow(elev, 0.65));
+                vec3 texSoft = (
+                  texture2D(uStripMap, vec2(sampleUv.x * 2.0, 0.5)).rgb +
+                  texture2D(uStripMap, vec2(sampleUv.x * 2.0 + 0.04, 0.5)).rgb +
+                  texture2D(uStripMap, vec2(sampleUv.x * 2.0 - 0.04, 0.5)).rgb
+                ) / 3.0;
+                finalCol = mix(grad, texSoft, 0.24 * (1.0 - elev * 0.5));
+              } else {
+                // Seamless horizon-to-ground fill eliminates any dark band behind the photo
+                float below = clamp(-y * 3.2, 0.0, 1.0);
+                finalCol = mix(uHorizonColor, uGroundColor, smoothstep(0.0, 1.0, below));
+              }
+              gl_FragColor = vec4(finalCol, uOpacity * dotMask);
+              #include <colorspace_fragment>
+            }
+          `,
+          transparent: true,
+          depthWrite: false,
+          side: THREE.BackSide,
+        });
+        skyExtObj = new THREE.Mesh(skyGeo, skyExtMat);
+        skyExtObj.position.set(0, avgTopY * 0.15, avgTopZ);
+        skyExtObj.renderOrder = -2;
+        skyExtObj.visible = Boolean(p.flatGround);
+        reconstructionGroup.add(skyExtObj);
+
         // Delicate silver-white architectural wireframe scaffold
         const wireStride = Math.max(4, Math.floor(meshDepth.width / 32));
         const wireVerts: number[] = [];
@@ -1186,10 +1444,10 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
           p.stage === "explore" && p.cameraMode === "explore" ? immersiveAmt : 0.0;
         const isPortalWindow =
           p.stage === "explore" &&
-          p.cameraMode === "explore" &&
-          immersiveAmt < 0.35 &&
-          !p.flatGround &&
-          !p.freeWalk
+            p.cameraMode === "explore" &&
+            immersiveAmt < 0.35 &&
+            !p.flatGround &&
+            !p.freeWalk
             ? 1.0
             : 0.0;
 
@@ -1282,9 +1540,26 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
           backdropObj.visible = bdOpacity > 0.02;
         }
 
-        // Silky ambient light wash behind floating window
-        ambientMat.uniforms.uOpacity.value =
-          p.stage === "explore" && p.cameraMode === "orbit" ? 0.65 : 0.96;
+        // Seamless Ground Extension & Overhead Sky/Ceiling Canopy (Flat Land mode only)
+        const showEnvExt = Boolean(p.flatGround) && p.stage === "explore" && activeSpatial > 0.05;
+        const isPurePixels = p.renderMode === "points" ? 1.0 : 0.0;
+        if (groundExtMat && groundExtObj) {
+          groundExtMat.uniforms.uOpacity.value = showEnvExt ? activeSpatial : 0.0;
+          groundExtMat.uniforms.uPixelMode.value = isPurePixels;
+          groundExtObj.visible = showEnvExt;
+        }
+        if (skyExtMat && skyExtObj) {
+          skyExtMat.uniforms.uOpacity.value = showEnvExt ? activeSpatial : 0.0;
+          skyExtMat.uniforms.uPixelMode.value = isPurePixels;
+          skyExtObj.visible = showEnvExt;
+        }
+
+        // Silky ambient light wash behind floating window (dimmed when full sky dome is active)
+        ambientMat.uniforms.uOpacity.value = showEnvExt
+          ? 0.0
+          : p.stage === "explore" && p.cameraMode === "orbit"
+            ? 0.65
+            : 0.96;
 
         if (wireMat && wireObj) {
           let wOpacity = 0;
@@ -1598,21 +1873,21 @@ export const SpatialViewport = forwardRef<SpatialViewportHandle, SpatialViewport
             baseExplorePos,
             isWalk
               ? {
-                  minX: -PLANE_WIDTH * 0.56,
-                  maxX: PLANE_WIDTH * 0.56,
-                  minY: -2.6,
-                  maxY: 2.8,
-                  minZ: -p.depthScale * 0.45,
-                  maxZ: Math.max(15.0, p.depthScale * 1.4 + 9.0),
-                }
+                minX: -PLANE_WIDTH * 0.56,
+                maxX: PLANE_WIDTH * 0.56,
+                minY: -2.6,
+                maxY: 2.8,
+                minZ: -p.depthScale * 0.45,
+                maxZ: Math.max(15.0, p.depthScale * 1.4 + 9.0),
+              }
               : {
-                  minX: -PLANE_WIDTH * 0.42,
-                  maxX: PLANE_WIDTH * 0.42,
-                  minY: -2.0,
-                  maxY: 2.2,
-                  minZ: Math.max(2.6, p.depthScale * 0.62 + 1.2),
-                  maxZ: Math.max(15.0, p.depthScale * 1.4 + 9.0),
-                },
+                minX: -PLANE_WIDTH * 0.42,
+                maxX: PLANE_WIDTH * 0.42,
+                minY: -2.0,
+                maxY: 2.2,
+                minZ: Math.max(2.6, p.depthScale * 0.62 + 1.2),
+                maxZ: Math.max(15.0, p.depthScale * 1.4 + 9.0),
+              },
           );
           baseExplorePos.set(clamped.x, clamped.y, clamped.z);
 
